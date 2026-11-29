@@ -29,7 +29,10 @@ Servidor MCP mínimo para conectar Claude Code, Claude (web/desktop) o ChatGPT a
 - Imágenes: se devuelven como imagen. Las de más de 1600 px o más de 1 MB se achican y pasan a JPEG.
 - PDF: se devuelve el texto de cada página, armado por renglón y con las columnas separadas por `|` para que las tablas (cantidad, descripción, precio) no se mezclen. Si el PDF es escaneado (sin texto), se devuelven las primeras 5 páginas como imágenes. Con `pdf_as_images: true` se agregan las imágenes aunque tenga texto (útil para sellos, firmas o tablas).
 - Texto (txt, csv, json, xml): se devuelve el texto.
-- Otros formatos (audio, video, Word, Excel): solo los datos del archivo.
+- Audio, notas de voz y video: se transcribe la voz a texto con Whisper de Cloudflare Workers AI (de los videos solo el sonido). Necesita `CF_ACCOUNT_ID` y `CF_AI_TOKEN`; sin ellas devuelve solo los datos del archivo.
+- Otros formatos (Word, Excel): solo los datos del archivo.
+
+Leer conversaciones o adjuntos no marca nada como visto: el servidor nunca llama a `update_last_seen`.
 
 Límite: 20 MB por adjunto. Solo se descargan archivos alojados en el mismo dominio que `CHATWOOT_URL`, y la URL sale de la API de Chatwoot, nunca del pedido.
 
@@ -48,6 +51,9 @@ Variables del servicio:
 | `CHATWOOT_API_TOKEN` | Token del agente dedicado (ver abajo) |
 | `MCP_SECRET` | Clave larga aleatoria (32+ caracteres) que protege el acceso |
 | `CHATWOOT_ALLOW_SEND` | Dejar vacío. Solo `true` si se quiere permitir responder a clientes |
+| `CF_ACCOUNT_ID` | Id de la cuenta de Cloudflare (Dines Group), para transcribir audios |
+| `CF_AI_TOKEN` | Token de API de Cloudflare con permisos **Workers AI - Read** y **Workers AI - Edit** (plantilla "Workers AI") |
+| `CHATWOOT_AI_DAILY_NEURONS` | Opcional. Tope diario de transcripción, por defecto `3000` (unos 60 minutos de audio), para no salir de lo gratis |
 
 El token de Chatwoot conviene que sea de un agente dedicado (por ejemplo "Asistente Claude"), sumado solo a las bandejas que necesite: así lo que haga queda firmado con ese agente y solo ve esas bandejas. Se copia desde **Perfil → Token de acceso** de ese agente.
 
