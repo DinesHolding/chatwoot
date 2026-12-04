@@ -243,7 +243,7 @@ const messageSummary = m => ({
 });
 
 function buildServer() {
-  const server = new McpServer({ name: 'chatwoot', version: '0.6.0' });
+  const server = new McpServer({ name: 'chatwoot', version: '0.7.0' });
 
   server.registerTool(
     'chatwoot_list_inboxes',
@@ -547,13 +547,60 @@ function buildServer() {
     }
   );
 
-  const contactSummary = c => ({ id: c.id, name: c.name, email: c.email, phone: c.phone_number });
+  // ---- Contacts ----
+  // Reads never touch conversations' "seen" state. Writes that change or remove data (update, delete, merge,
+  // note delete) only act with confirm=true; without it they return a preview and change nothing.
+  const contactInboxes = c =>
+    (c.contact_inboxes || []).map(ci => ({
+      inbox_id: ci.inbox?.id ?? null,
+      inbox: ci.inbox?.name ?? null,
+      channel: ci.inbox?.channel_type ?? null,
+      source_id: ci.source_id,
+    }));
+
+  const contactSummary = c => ({
+    id: c.id,
+    name: c.name,
+    email: c.email,
+    phone: c.phone_number,
+    identifier: c.identifier || null,
+    ...(c.contact_inboxes ? { inboxes: contactInboxes(c).map(i => ({ id: i.inbox_id, name: i.inbox })) } : {}),
+  });
+
+  const contactDetail = c => ({
+    id: c.id,
+    name: c.name,
+    email: c.email,
+    phone: c.phone_number,
+    identifier: c.identifier || null,
+    blocked: c.blocked ?? false,
+    availability: c.availability_status ?? null,
+    created_at: ts(c.created_at),
+    last_activity_at: ts(c.last_activity_at),
+    additional_attributes: c.additional_attributes || {},
+    custom_attributes: c.custom_attributes || {},
+    contact_inboxes: contactInboxes(c),
+  });
+
+  const noteSummary = n => ({
+    id: n.id,
+    content: n.content,
+    author: n.user?.name || n.user?.available_name || null,
+    created_at: ts(n.created_at),
+    updated_at: ts(n.updated_at),
+  });
+
+  const getContact = async id => (await api(`/contacts/${id}`)).payload;
+  const contactConversations = async id => ((await api(`/contacts/${id}/conversations`)).payload || []).map(conversationSummary);
+  const soft = p => p.catch(e => ({ error: String(e.message || e) }));
+  const confirmHint = 'Nothing was changed. Show this preview to the user and call again with confirm=true only after their explicit OK.';
 
   server.registerTool(
     'chatwoot_search_contacts',
     {
       description:
-        'Search contacts by name, email, phone or identifier. Use it before creating a contact to avoid duplicates.',
+        'Search contacts by name, email, phone or identifier (partial match, 15 per page). Each result lists the inboxes ' +
+        'the contact is in. Use it before creating a contact to avoid duplicates, and to find duplicates to merge.',
       inputSchema: { q: z.string().min(1), page: z.number().int().min(1).optional().describe('15 results per page') },
       annotations: { readOnlyHint: true },
     },
@@ -568,21 +615,397 @@ function buildServer() {
   );
 
   server.registerTool(
+    'chatwoot_get_contact',
+    {
+      description:
+        'Get a contact with all its data: email, phone, identifier, attributes, the inboxes it is in (with source_id, ' +
+        'e.g. the WhatsApp number or privacy id), its labels, its private contact notes and its latest 20 conversations.',
+      inputSchema: { contact_id: z.number().int() },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ contact_id }) => {
+      try {
+        const [contact, conversations, labels, notes] = await Promise.all([
+          getContact(contact_id),
+          soft(contactConversations(contact_id)),
+          soft(api(`/contacts/${contact_id}/labels`).then(r => r.payload ?? r)),
+          soft(api(`/contacts/${contact_id}/notes`).then(r => (Array.isArray(r) ? r : r.payload || []).map(noteSummary))),
+        ]);
+        return ok({ contact: contactDetail(contact), labels, notes, conversations });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  const SORTS = ['name', 'email', 'phone_number', 'last_activity_at', 'created_at', 'company', 'city', 'country'];
+
+  server.registerTool(
+    'chatwoot_list_contacts',
+    {
+      description:
+        'List contacts, 15 per page. Chatwoot only lists contacts that have an email, phone or identifier ' +
+        '(anonymous website visitors are left out); use chatwoot_search_contacts or chatwoot_filter_contacts to find others.',
+      inputSchema: {
+        sort: z
+          .enum([...SORTS, ...SORTS.map(s => `-${s}`)])
+          .optional()
+          .describe('Field to sort by; prefix with - for descending (e.g. -last_activity_at). Default: Chatwoot order'),
+        labels: z.array(z.string()).optional().describe('Only contacts with any of these labels'),
+        page: z.number().int().min(1).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ sort, labels, page }) => {
+      try {
+        const path = labels?.length ? `/contacts?${labels.map(l => `labels[]=${encodeURIComponent(l)}`).join('&')}` : '/contacts';
+        const { meta, payload } = await api(path, { query: { sort, page } });
+        return ok({ total: meta?.count ?? null, page: Number(meta?.current_page ?? page ?? 1), contacts: payload.map(contactSummary) });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_filter_contacts',
+    {
+      description:
+        'Filter contacts by exact conditions (15 per page). Standard attributes: name, email, phone_number, identifier, ' +
+        'country_code, city, company, labels, created_at, last_activity_at, blocked; custom attribute keys also work. ' +
+        'Operators: equal_to, not_equal_to, contains, does_not_contain, starts_with (phone_number), is_present, ' +
+        'is_not_present (labels), is_greater_than, is_less_than, days_before (dates: YYYY-MM-DD, or a number of days).',
+      inputSchema: {
+        conditions: z
+          .array(
+            z.object({
+              attribute: z.string().min(1),
+              operator: z.enum([
+                'equal_to',
+                'not_equal_to',
+                'contains',
+                'does_not_contain',
+                'starts_with',
+                'is_present',
+                'is_not_present',
+                'is_greater_than',
+                'is_less_than',
+                'days_before',
+              ]),
+              value: z
+                .union([z.string(), z.number(), z.boolean(), z.array(z.string())])
+                .optional()
+                .describe('Not needed for is_present / is_not_present'),
+            })
+          )
+          .min(1),
+        match: z.enum(['and', 'or']).optional().describe('How conditions combine. Default: and'),
+        page: z.number().int().min(1).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ conditions, match, page }) => {
+      try {
+        const payload = conditions.map((c, i) => ({
+          attribute_key: c.attribute,
+          filter_operator: c.operator,
+          values: c.value === undefined ? [] : Array.isArray(c.value) ? c.value : [c.value],
+          query_operator: i < conditions.length - 1 ? match || 'and' : null,
+        }));
+        const r = await api('/contacts/filter', { method: 'POST', query: { page }, body: { payload } });
+        return ok({ total: r.meta?.count ?? null, page: page || 1, contacts: (r.payload || []).map(contactSummary) });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
     'chatwoot_create_contact',
     {
       description:
-        'Create a contact. Search first to avoid duplicates. For email inboxes the contact needs an email; for WhatsApp, a phone in E.164 (+5491112345678).',
+        'Create a contact. Search first to avoid duplicates. For email inboxes the contact needs an email; for WhatsApp, a phone in E.164 (+5491112345678). ' +
+        'Pass inbox_id to also add the contact to that inbox (see chatwoot_add_contact_to_inbox).',
       inputSchema: {
         name: z.string().min(1),
         email: z.string().email().optional(),
         phone_number: z.string().optional(),
+        identifier: z.string().optional().describe('External id (e.g. the customer id in Odoo); must be unique'),
+        inbox_id: z.number().int().optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ name, email, phone_number }) => {
+    async ({ name, email, phone_number, identifier, inbox_id }) => {
       try {
-        const { payload } = await api('/contacts', { method: 'POST', body: { name, email, phone_number } });
-        return ok(contactSummary(payload.contact));
+        const { payload } = await api('/contacts', { method: 'POST', body: { name, email, phone_number, identifier, inbox_id } });
+        const linked = payload.contact.contact_inboxes?.length ? payload.contact.contact_inboxes : [];
+        if (!linked.length && payload.contact_inbox?.inbox) linked.push(payload.contact_inbox);
+        return ok(contactSummary({ ...payload.contact, contact_inboxes: linked }));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  const EDITABLE = ['name', 'email', 'phone_number', 'identifier', 'blocked'];
+
+  server.registerTool(
+    'chatwoot_update_contact',
+    {
+      description:
+        "Edit a contact: name, email, phone, identifier, blocked, and additional or custom attributes (keys you pass are merged; " +
+        'remove_custom_attributes deletes keys). Pass null to clear email, phone or identifier. Without confirm=true it only ' +
+        "returns a preview of the change; call with confirm=true only after the user's explicit OK for that exact change. " +
+        'Email, phone and identifier must be unique: if another contact already has them, Chatwoot refuses (that usually means a ' +
+        'duplicate to merge with chatwoot_merge_contacts). blocked=true stops the contact from reaching the account.',
+      inputSchema: {
+        contact_id: z.number().int(),
+        name: z.string().min(1).optional(),
+        email: z.string().email().nullable().optional(),
+        phone_number: z.string().nullable().optional().describe('E.164, e.g. +5491112345678'),
+        identifier: z.string().nullable().optional(),
+        blocked: z.boolean().optional(),
+        additional_attributes: z
+          .record(z.string(), z.any())
+          .optional()
+          .describe('e.g. company_name, city, country, country_code, description, social_profiles'),
+        custom_attributes: z.record(z.string(), z.any()).optional(),
+        remove_custom_attributes: z.array(z.string()).optional(),
+        confirm: z.boolean().optional().describe('true applies the change; omit for a preview'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    async ({ contact_id, confirm, remove_custom_attributes, ...fields }) => {
+      try {
+        const current = await getContact(contact_id);
+        const body = {};
+        const changes = {};
+        EDITABLE.forEach(k => {
+          if (fields[k] === undefined) return;
+          const from = current[k] ?? null;
+          const to = fields[k];
+          if (from !== to) {
+            body[k] = to;
+            changes[k === 'phone_number' ? 'phone' : k] = { from, to };
+          }
+        });
+        ['additional_attributes', 'custom_attributes'].forEach(k => {
+          if (!fields[k]) return;
+          body[k] = fields[k];
+          Object.entries(fields[k]).forEach(([key, to]) => {
+            const from = current[k]?.[key] ?? null;
+            if (JSON.stringify(from) !== JSON.stringify(to)) changes[`${k}.${key}`] = { from, to };
+          });
+        });
+        const removing = (remove_custom_attributes || []).filter(key => key in (current.custom_attributes || {}));
+        removing.forEach(key => (changes[`custom_attributes.${key}`] = { from: current.custom_attributes[key], to: '(removed)' }));
+        if (!Object.keys(changes).length) return ok({ contact_id, changes: {}, note: 'Nothing to change' });
+
+        if (!confirm) return ok({ preview: true, contact: contactSummary(current), changes, note: confirmHint });
+
+        if (Object.keys(body).length) await api(`/contacts/${contact_id}`, { method: 'PATCH', body });
+        if (removing.length) {
+          await api(`/contacts/${contact_id}/destroy_custom_attributes`, { method: 'POST', body: { custom_attributes: removing } });
+        }
+        return ok({ updated: true, changes, contact: contactDetail(await getContact(contact_id)) });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_merge_contacts',
+    {
+      description:
+        'Merge two contacts that are the same person (e.g. a WhatsApp privacy id and the phone contact). The base contact ' +
+        'stays; the other one is DELETED after its conversations, messages, inbox links and notes move to the base. ' +
+        'Conversations are not joined: each keeps its own history under the base contact. The base keeps its own name, email, ' +
+        'phone and attributes; only fields it lacks are filled from the other one. This CANNOT be undone. Without ' +
+        "confirm=true it returns a preview of both contacts and the result; call with confirm=true only after the user's " +
+        'explicit OK naming which contact stays and which is absorbed.',
+      inputSchema: {
+        base_contact_id: z.number().int().describe('Contact that stays'),
+        mergee_contact_id: z.number().int().describe('Contact that is absorbed and deleted'),
+        confirm: z.boolean().optional().describe('true merges; omit for a preview'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    async ({ base_contact_id, mergee_contact_id, confirm }) => {
+      try {
+        if (base_contact_id === mergee_contact_id) throw new Error('base_contact_id and mergee_contact_id are the same contact');
+        const [base, mergee] = await Promise.all([getContact(base_contact_id), getContact(mergee_contact_id)]);
+
+        if (!confirm) {
+          const [baseConvs, mergeeConvs] = await Promise.all([
+            soft(contactConversations(base_contact_id)),
+            soft(contactConversations(mergee_contact_id)),
+          ]);
+          const keys = ['name', 'email', 'phone_number', 'identifier'];
+          const result = Object.fromEntries(keys.map(k => [k === 'phone_number' ? 'phone' : k, base[k] || mergee[k] || null]));
+          const lost = keys
+            .filter(k => base[k] && mergee[k] && base[k] !== mergee[k])
+            .map(k => ({ field: k === 'phone_number' ? 'phone' : k, kept: base[k], dropped: mergee[k] }));
+          return ok({
+            preview: true,
+            stays: { ...contactDetail(base), conversations: baseConvs },
+            absorbed_and_deleted: { ...contactDetail(mergee), conversations: mergeeConvs },
+            result: { id: base.id, ...result, inboxes: [...contactInboxes(base), ...contactInboxes(mergee)] },
+            values_dropped: lost,
+            note: confirmHint,
+          });
+        }
+
+        await api('/actions/contact_merge', { method: 'POST', body: { base_contact_id, mergee_contact_id } });
+        const [merged, conversations] = await Promise.all([getContact(base_contact_id), soft(contactConversations(base_contact_id))]);
+        return ok({ merged: true, deleted_contact_id: mergee_contact_id, contact: contactDetail(merged), conversations });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_delete_contact',
+    {
+      description:
+        'DELETE a contact together with ALL its conversations, messages and notes. This CANNOT be undone. For a duplicate, ' +
+        "use chatwoot_merge_contacts instead so no history is lost. Chatwoot only lets administrators delete contacts, and " +
+        "refuses while the contact is online. Without confirm=true it returns a preview; call with confirm=true only after the user's explicit OK.",
+      inputSchema: {
+        contact_id: z.number().int(),
+        confirm: z.boolean().optional().describe('true deletes; omit for a preview'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    async ({ contact_id, confirm }) => {
+      try {
+        const [contact, conversations] = await Promise.all([getContact(contact_id), soft(contactConversations(contact_id))]);
+        if (!confirm) {
+          return ok({ preview: true, will_delete: { ...contactDetail(contact), conversations }, note: confirmHint });
+        }
+        await api(`/contacts/${contact_id}`, { method: 'DELETE' });
+        return ok({ deleted: true, contact: contactSummary(contact) });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_set_contact_labels',
+    {
+      description:
+        'Replace the labels of a contact with the given list (pass the current ones too to keep them; [] removes all). ' +
+        'Contact labels are separate from conversation labels.',
+      inputSchema: { contact_id: z.number().int(), labels: z.array(z.string()) },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ contact_id, labels }) => {
+      try {
+        const r = await api(`/contacts/${contact_id}/labels`, { method: 'POST', body: { labels } });
+        return ok({ contact_id, labels: r.payload ?? r });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_add_contact_note',
+    {
+      description: 'Add a private note to a contact (shown in the contact panel, only agents see it; the customer is not notified).',
+      inputSchema: { contact_id: z.number().int(), content: z.string().min(1) },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ contact_id, content }) => {
+      try {
+        const n = await api(`/contacts/${contact_id}/notes`, { method: 'POST', body: { note: { content } } });
+        return ok({ created: noteSummary(n) });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_update_contact_note',
+    {
+      description:
+        "Replace the text of a contact note (ids from chatwoot_get_contact). Without confirm=true it returns a preview; " +
+        "call with confirm=true only after the user's explicit OK.",
+      inputSchema: {
+        contact_id: z.number().int(),
+        note_id: z.number().int(),
+        content: z.string().min(1),
+        confirm: z.boolean().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    async ({ contact_id, note_id, content, confirm }) => {
+      try {
+        const current = noteSummary(await api(`/contacts/${contact_id}/notes/${note_id}`));
+        if (!confirm) return ok({ preview: true, note_id, from: current.content, to: content, note: confirmHint });
+        const n = await api(`/contacts/${contact_id}/notes/${note_id}`, { method: 'PATCH', body: { note: { content } } });
+        return ok({ updated: noteSummary(n) });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_delete_contact_note',
+    {
+      description:
+        "Delete a contact note. This cannot be undone. Without confirm=true it returns a preview; call with confirm=true only after the user's explicit OK.",
+      inputSchema: { contact_id: z.number().int(), note_id: z.number().int(), confirm: z.boolean().optional() },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    async ({ contact_id, note_id, confirm }) => {
+      try {
+        const current = noteSummary(await api(`/contacts/${contact_id}/notes/${note_id}`));
+        if (!confirm) return ok({ preview: true, will_delete: current, note: confirmHint });
+        await api(`/contacts/${contact_id}/notes/${note_id}`, { method: 'DELETE' });
+        return ok({ deleted: true, note: current });
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_list_contactable_inboxes',
+    {
+      description:
+        'List the inboxes where a new conversation can be started with this contact, with the source_id each would use ' +
+        '(e.g. the WhatsApp number or the email address).',
+      inputSchema: { contact_id: z.number().int() },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ contact_id }) => {
+      try {
+        const { payload } = await api(`/contacts/${contact_id}/contactable_inboxes`);
+        return ok(payload.map(ci => ({ inbox_id: ci.inbox?.id, inbox: ci.inbox?.name, channel: ci.inbox?.channel_type, source_id: ci.source_id })));
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
+
+  server.registerTool(
+    'chatwoot_add_contact_to_inbox',
+    {
+      description:
+        'Link a contact to an inbox so a conversation can be opened there (nothing is sent to the customer). source_id is the ' +
+        'address on that channel; for WhatsApp and email inboxes Chatwoot derives it from the contact phone or email when omitted.',
+      inputSchema: { contact_id: z.number().int(), inbox_id: z.number().int(), source_id: z.string().optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ contact_id, inbox_id, source_id }) => {
+      try {
+        const ci = await api(`/contacts/${contact_id}/contact_inboxes`, { method: 'POST', body: { inbox_id, source_id } });
+        return ok(contactInboxes({ contact_inboxes: [ci] })[0]);
       } catch (e) {
         return fail(e);
       }

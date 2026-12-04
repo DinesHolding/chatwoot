@@ -16,11 +16,26 @@ Servidor MCP mínimo para conectar Claude Code, Claude (web/desktop) o ChatGPT a
 | `chatwoot_assign` | Asigna o quita agente y/o equipo | No |
 | `chatwoot_set_labels` | Reemplaza las etiquetas de la conversación | No |
 | `chatwoot_set_priority` | Cambia o quita la prioridad | No |
-| `chatwoot_search_contacts` / `chatwoot_create_contact` | Busca y crea contactos | No |
+| `chatwoot_search_contacts` | Busca contactos por nombre, email, teléfono o identificador; muestra en qué bandejas está cada uno | No |
+| `chatwoot_list_contacts` / `chatwoot_filter_contacts` | Lista contactos (orden y etiquetas) o los filtra por condiciones (atributo, operador, valor) | No |
+| `chatwoot_get_contact` | Trae un contacto completo: datos, atributos, bandejas con su `source_id`, etiquetas, notas y últimas 20 conversaciones | No |
+| `chatwoot_create_contact` | Crea un contacto (opcional: identificador y bandeja) | No |
+| `chatwoot_update_contact` | Edita nombre, email, teléfono, identificador, bloqueo y atributos. Pide `confirm=true` | No |
+| `chatwoot_merge_contacts` | Une dos contactos duplicados: el absorbido se borra y sus conversaciones, mensajes, bandejas y notas pasan al que queda. **No se puede deshacer.** Pide `confirm=true` | No |
+| `chatwoot_delete_contact` | Borra un contacto con todas sus conversaciones. **No se puede deshacer**; solo administradores. Pide `confirm=true` | No |
+| `chatwoot_set_contact_labels` | Reemplaza las etiquetas del contacto | No |
+| `chatwoot_add_contact_note` / `chatwoot_update_contact_note` / `chatwoot_delete_contact_note` | Notas privadas del contacto (editar y borrar piden `confirm=true`) | No |
+| `chatwoot_list_contactable_inboxes` / `chatwoot_add_contact_to_inbox` | Bandejas donde se le puede abrir conversación al contacto, y vincularlo a una | No |
 | `chatwoot_create_conversation` | Abre una conversación nueva para un contacto; opcionalmente guarda el mensaje original del cliente como nota privada | No |
 | `chatwoot_send_reply` | Envía una respuesta al cliente por su canal | **Sí** |
 
 \* Al resolver, las automatizaciones o bots de la bandeja pueden reaccionar (por ejemplo la encuesta de satisfacción o una respuesta automática) si están configurados.
+
+### Contactos
+
+Las herramientas que cambian o borran datos (`chatwoot_update_contact`, `chatwoot_merge_contacts`, `chatwoot_delete_contact`, editar y borrar notas) sin `confirm=true` solo devuelven una vista previa de lo que harían y no tocan nada. Se usan con `confirm=true` únicamente después del OK explícito de la persona.
+
+Para unir duplicados (por ejemplo, el id privado de WhatsApp `@lid` y el contacto con el teléfono), el contacto que queda conserva su nombre, email, teléfono y atributos; los campos que le falten se completan con los del absorbido. Las conversaciones no se juntan en una: cada una sigue con su historial, ahora bajo el mismo contacto. La vista previa muestra los dos contactos, sus conversaciones, el resultado y los valores que se pierden.
 
 ### Adjuntos
 
